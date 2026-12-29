@@ -1,0 +1,8 @@
+# Personal targets and run history stay local
+config.json
+seen.json
+seen.tmp
+matches.md
+watcher.log
+.env
+__pycache__/

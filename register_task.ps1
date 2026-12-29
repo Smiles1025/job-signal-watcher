@@ -1,0 +1,11 @@
+# Registers a daily Windows scheduled task for the watcher (runs as the current user).
+param([string]$At = '7:00am', [string]$TaskName = 'JobSignalWatcher')
+$ErrorActionPreference = 'Stop'
+
+$python = (Get-Command pythonw.exe).Source
+$action = New-ScheduledTaskAction -Execute $python -Argument "`"$PSScriptRoot\watcher.py`"" -WorkingDirectory $PSScriptRoot
+$trigger = New-ScheduledTaskTrigger -Daily -At $At
+# Catch up after the machine was off or asleep at the scheduled time.
+$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+
+Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Force
