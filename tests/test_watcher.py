@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import logging
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -45,8 +46,37 @@ class WatcherTests(unittest.TestCase):
 
     def test_each_location_is_judged_separately(self):
         config = {**CONFIG, "exclude_location_pattern": "Canada|Toronto"}
-        self.assertFalse(watcher.location_matches("Austin, TX - Hybrid; Toronto - Remote", config))
-        self.assertTrue(watcher.location_matches("Toronto - Remote; Atlanta, GA - Remote", config))
+        def check(location):
+            return watcher.location_matches({"title": "Architect", "location": location}, config)
+
+        self.assertFalse(check("Austin, TX - Hybrid; Toronto - Remote"))
+        self.assertTrue(check("Toronto - Remote; Atlanta, GA - Remote"))
+
+    def test_remote_only_requires_evidence(self):
+        rules = {"remote_only": True, "exclude_location_pattern": "Canada"}
+        cases = [
+            ("Architect", "Remote (United States)", True),
+            ("Architect (Remote)", "", True),
+            ("Architect (Remote - Canada)", "", False),
+            ("Architect", "Austin, TX", False),
+            ("Architect", "", False),
+        ]
+        for title, location, expected in cases:
+            with self.subTest(title=title, location=location):
+                posting = {"title": title, "location": location}
+                self.assertEqual(watcher.location_matches(posting, rules), expected)
+
+    def test_rss_locations_and_per_board_overrides(self):
+        feed = (b'<rss xmlns:j="urn:j"><channel>'
+                b'<item><guid>1</guid><title>Architect</title><j:location>USA, Canada</j:location>'
+                b'<j:company>Acme</j:company></item>'
+                b'<item><guid>2</guid><title>Architect</title><region>EMEA Only</region></item>'
+                b'</channel></rss>')
+        board = {"name": "Feed", "type": "rss", "url": "u", "all_remote": True,
+                 "location_pattern": "USA", "exclude_location_pattern": ""}
+        config = {**CONFIG, "remote_only": True, "exclude_location_pattern": "Canada", "boards": [board]}
+        found, _ = watcher.collect(config, set(), lambda url, body=None: feed)
+        self.assertEqual([(p["company"], p["location"]) for p in found], [("Acme", "USA, Canada")])
 
     def test_workday_detail_reveals_hidden_locations(self):
         config = {**CONFIG, "exclude_location_pattern": "New Zealand",
@@ -116,6 +146,49 @@ class WatcherTests(unittest.TestCase):
         for feed, expected in ((rss, ("A", "https://a")), (atom, ("B", "https://b"))):
             [result] = watcher.fetch_rss({"url": "u"}, lambda url, body=None: feed)
             self.assertEqual((result["title"], result["url"]), expected)
+
+
+class ToastTests(unittest.TestCase):
+    def setUp(self):
+        self.platform = mock.patch.object(watcher.sys, "platform", "win32")
+        self.platform.start()
+        self.addCleanup(self.platform.stop)
+        self.no_window = mock.patch.object(watcher.subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True)
+        self.no_window.start()
+        self.addCleanup(self.no_window.stop)
+
+    @mock.patch.object(watcher.subprocess, "run")
+    def test_loudtoast_receives_text_without_command_interpolation(self, run):
+        watcher.toast("Title ' &", "Body $()")
+        run.assert_called_once()
+        args, kwargs = run.call_args
+        self.assertIn("-BreakThrough Auto", args[0][-1])
+        self.assertEqual(kwargs["env"]["TOAST_TITLE"], "Title ' &")
+        self.assertEqual(kwargs["env"]["TOAST_BODY"], "Body $()")
+        self.assertTrue(kwargs["check"])
+
+    @mock.patch.object(watcher.subprocess, "run")
+    def test_missing_loudtoast_falls_back(self, run):
+        run.side_effect = [subprocess.CalledProcessError(3, "powershell"), None]
+        with self.assertLogs("watcher", level="WARNING") as logs:
+            watcher.toast("Title", "Body")
+        self.assertIn("not installed", logs.output[0])
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args.args[0][-1], watcher.TOAST_SCRIPT)
+
+    @mock.patch.object(watcher.subprocess, "run")
+    def test_loudtoast_error_is_logged_without_fallback(self, run):
+        run.side_effect = subprocess.CalledProcessError(1, "powershell", stderr=b"module failed")
+        with self.assertLogs("watcher", level="WARNING") as logs:
+            watcher.toast("Title", "Body")
+        self.assertIn("module failed", logs.output[0])
+        run.assert_called_once()
+
+    @mock.patch.object(watcher.subprocess, "run")
+    def test_non_windows_does_not_run_powershell(self, run):
+        with mock.patch.object(watcher.sys, "platform", "linux"):
+            watcher.toast("Title", "Body")
+        run.assert_not_called()
 
 
 if __name__ == "__main__":

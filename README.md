@@ -1,6 +1,6 @@
 # job-signal-watcher
 
-A small scheduled watcher that polls public job boards and alerts you only when a **new** posting matches your filters. Python standard library only.
+A small scheduled watcher that polls public job boards and alerts you only when a **new** posting matches your filters. The Python watcher uses only the standard library.
 
 ## What it shows
 
@@ -31,7 +31,8 @@ On Linux or macOS, schedule with cron: `0 7 * * * python3 /path/to/watcher.py`
 |---|---|
 | `title_pattern` | Case-insensitive regex a title must match |
 | `exclude_title_pattern` | Optional regex that rejects a title |
-| `location_pattern` | Optional regex for location; postings with no listed location are kept |
+| `remote_only` | Keep only postings whose location or title says remote (or "home office"), or that come from an `all_remote` board |
+| `location_pattern` | Optional regex for location; postings with no listed location pass it |
 | `exclude_location_pattern` | Optional regex that rejects a location. In a `;`-separated list, each place is judged alone |
 | `boards` | Sources to poll |
 
@@ -44,11 +45,25 @@ On Linux or macOS, schedule with cron: `0 7 * * * python3 /path/to/watcher.py`
 | `workday` | `tenant`, `host`, `site`, `searches`, `max_pages` | `<tenant>.<host>.myworkdayjobs.com/<site>` |
 | `rss` | `url` | Any RSS 2.0 or Atom feed |
 
-Every board also needs a `name`.
+Every board also needs a `name`. A board can override any filter above for its own postings.
+
+### RSS and Atom feeds
+
+Title, link and ID are read from each item. Location comes from `location`, `region` or `locationRestriction` elements in any namespace, and company from `company` or `companyName`.
+
+Remote-only job boards often give just a country, so mark them `"all_remote": true` and override `location_pattern` to choose the countries you accept (see `config.example.json`). Check each feed's terms and poll it sparingly.
 
 ## Alerts
 
-Each batch of matches is appended to `matches.md`. On Windows you also get a desktop notification. For email, set these environment variables (use an app password, never your main one):
+Each batch of matches is appended to `matches.md`. On Windows you also get a desktop notification. For [LoudToast](https://github.com/dooblpls/LoudToast) notifications that can break through Do Not Disturb, install the module for the same Windows user that runs the watcher, using Windows PowerShell 5.1:
+
+```powershell
+Install-Module LoudToast -Scope CurrentUser
+```
+
+LoudToast's `Auto` breakthrough can temporarily turn off Windows Do Not Disturb for all apps and attempts to restore the previous user-selected mode afterward. An active automatic rule may remain off until it triggers again; a Focus session cannot be ended. LoudToast uses undocumented Windows 11 interfaces that may change. If the module is not installed, the watcher logs a warning and uses the original notification, which respects Do Not Disturb. Other notification failures are logged in `watcher.log`; the report and email are still attempted.
+
+For email, set these environment variables (use an app password, never your main one):
 
 `SMTP_HOST`, `SMTP_PORT` (default 587, STARTTLS), `SMTP_USER`, `SMTP_PASSWORD`, `ALERT_TO` (defaults to `SMTP_USER`)
 

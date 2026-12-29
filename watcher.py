@@ -17,6 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 ATOM = "{http://www.w3.org/2005/Atom}"
+REMOTE = r"\bremote\b|\bhome office\b"
 WORKDAY_PAGE = 20
 log = logging.getLogger("watcher")
 
@@ -113,16 +114,33 @@ def resolve_location(posting, fetch):
         log.warning("No detail for %s", posting["url"], exc_info=True)
 
 
+def feed_values(item, names):
+    """Text of child elements with these local names, whatever their XML namespace."""
+    return [child.text.strip() for child in item
+            if child.tag.rsplit("}", 1)[-1] in names and child.text and child.text.strip()]
+
+
+def feed_job(item, key, title, url):
+    # Job feeds have no standard location element; these are the names seen in practice.
+    location = "; ".join(feed_values(item, {"location", "region", "locationRestriction"}))
+    posting = job(key, title, url, location)
+    company = feed_values(item, {"company", "companyName"})
+    if company:
+        posting["company"] = company[0]
+    return posting
+
+
 def fetch_rss(board, fetch):
     root = ET.fromstring(fetch(board["url"]))
     result = []
     for item in root.iter("item"):
         link = item.findtext("link", "")
-        result.append(job(item.findtext("guid") or link, item.findtext("title", ""), link))
+        result.append(feed_job(item, item.findtext("guid") or link, item.findtext("title", ""), link))
     for entry in root.iter(f"{ATOM}entry"):
         element = entry.find(f"{ATOM}link")
         link = element.get("href", "") if element is not None else ""
-        result.append(job(entry.findtext(f"{ATOM}id") or link, entry.findtext(f"{ATOM}title", ""), link))
+        result.append(feed_job(entry, entry.findtext(f"{ATOM}id") or link,
+                               entry.findtext(f"{ATOM}title", ""), link))
     return result
 
 
@@ -143,18 +161,27 @@ def title_matches(title, config):
     return bool(re.search(config["title_pattern"], title, re.I))
 
 
-def location_matches(location, config):
-    # A posting with no location is kept: a false positive is cheaper than a miss.
-    if not location:
-        return True
-    wanted = config.get("location_pattern")
-    unwanted = config.get("exclude_location_pattern")
+def location_matches(posting, rules):
+    wanted = rules.get("location_pattern")
+    unwanted = rules.get("exclude_location_pattern")
+    remote_only = rules.get("remote_only")
+
+    def excluded(text):
+        return bool(unwanted and re.search(unwanted, text, re.I))
+
+    title = posting["title"]
+    remote = posting.get("remote") or bool(re.search(REMOTE, title, re.I) and not excluded(title))
+
+    def acceptable(place):
+        if not place:
+            # Without a remote filter, a false positive is cheaper than a miss.
+            return remote or not remote_only
+        if (wanted and not re.search(wanted, place, re.I)) or excluded(place):
+            return False
+        return not remote_only or remote or bool(re.search(REMOTE, place, re.I))
+
     # Each ";"-separated place is judged alone; one acceptable place is enough.
-    return any(
-        (not wanted or re.search(wanted, place, re.I))
-        and not (unwanted and re.search(unwanted, place, re.I))
-        for place in location.split(";")
-    )
+    return any(acceptable(place.strip()) for place in posting["location"].split(";"))
 
 
 def collect(config, seen, fetch=http):
@@ -169,15 +196,17 @@ def collect(config, seen, fetch=http):
             failed.append(name)
             continue
         log.info("%s: %d postings", name, len(postings))
+        rules = {**config, **board}
         for posting in postings:
             key = f"{board['type']}:{name}:{posting['id']}"
-            if key in keys or not title_matches(posting["title"], config):
+            if key in keys or not title_matches(posting["title"], rules):
                 continue
             if "detail" in posting:
                 resolve_location(posting, fetch)
-            if location_matches(posting["location"], config):
+            posting["remote"] = board.get("all_remote", False)
+            if location_matches(posting, rules):
                 keys.add(key)
-                found.append({**posting, "company": name, "key": key})
+                found.append({"company": name, **posting, "key": key})
     return found, failed
 
 
@@ -200,7 +229,15 @@ def send_email(found):
         smtp.send_message(message)
 
 
+LOUD_TOAST_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+if (-not (Get-Module -ListAvailable -Name LoudToast)) { exit 3 }
+Import-Module LoudToast -ErrorAction Stop
+Show-Toast -Title $env:TOAST_TITLE -Body $env:TOAST_BODY -BreakThrough Auto
+"""
+
 TOAST_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
 $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
 $xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent('ToastText02')
 $text = $xml.GetElementsByTagName('text')
@@ -215,13 +252,27 @@ $app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell
 def toast(title, body):
     if sys.platform != "win32":
         return
+    options = {
+        "env": {**os.environ, "TOAST_TITLE": title, "TOAST_BODY": body},
+        "check": True, "capture_output": True, "timeout": 30,
+        "creationflags": subprocess.CREATE_NO_WINDOW,
+    }
     try:
-        subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", TOAST_SCRIPT],
-            env={**os.environ, "TOAST_TITLE": title, "TOAST_BODY": body},
-            check=True, capture_output=True, timeout=30,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
+        try:
+            subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", LOUD_TOAST_SCRIPT],
+                **options,
+            )
+        except subprocess.CalledProcessError as error:
+            if error.returncode != 3:
+                raise
+            log.warning("LoudToast is not installed; falling back to a standard desktop notification")
+            subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", TOAST_SCRIPT],
+                **options,
+            )
+    except subprocess.CalledProcessError as error:
+        log.warning("Desktop notification failed: %s", (error.stderr or b"").decode(errors="replace"), exc_info=True)
     except (OSError, subprocess.SubprocessError):
         log.warning("Desktop notification failed", exc_info=True)
 
